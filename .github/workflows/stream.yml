@@ -40,7 +40,7 @@ jobs:
           const FILE_RE = /\.(mp4|webm|mkv|mov|m4v)(\?|#|$)/i;
           const HLS_RE = /\.m3u8(\?|#|$)/i;
           const HLS_HINT_RE = /(m3u8|playlist|master|manifest|index|hls)/i;
-          const BAD_RE = /(doubleclick|googlesyndication|adservice|popads|/ads?/|/ad_|preroll|banner)/i;
+          const BAD_RE = /(doubleclick|googlesyndication|adservice|popads|\/ads?\/|\/ad_|preroll|banner)/i;
           const urls = (process.env.URLS || '').split(/\s+/).filter(u => /^https?:\/\//.test(u));
           const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
           const MIN_SIZE = 102400;
@@ -157,7 +157,7 @@ jobs:
                 const direct = [];
                 const hls = [];
                 const seen = new Set();
-                const refererOf = new Map(); // candidate url -> referer (frame that requested it)
+                const refererOf = new Map();
 
                 const add = (u, why, ref) => {
                   if (!u || seen.has(u) || !/^https?:/i.test(u)) return;
@@ -191,9 +191,10 @@ jobs:
                       return;
                     }
                     // playlist بدون پسوند m3u8: محتوا را چک کن
-                    if (!seen.has(url) && HLS_HINT_RE.test(url) && (ct.includes('text') || ct.includes('octet') || ct.includes('json') === false) && r.status() === 200) {
+                    const skipType = ct.startsWith('image/') || ct.startsWith('video/') || ct.includes('html') || ct.includes('javascript') || ct.includes('css') || ct.includes('font');
+                    if (!seen.has(url) && !skipType && HLS_HINT_RE.test(url) && r.status() === 200 && !BAD_RE.test(url)) {
                       const len = parseInt(r.headers()['content-length'] || '0', 10);
-                      if (len > 0 && len < 200000) {
+                      if (len === 0 || len < 200000) {
                         const txt = await r.text().catch(() => '');
                         if (txt.trimStart().startsWith('#EXTM3U')) {
                           seen.add(url); hls.push(url); refererOf.set(url, ref);
@@ -295,7 +296,6 @@ jobs:
                   const ref = refererOf.get(target) || pageUrl;
                   console.log('  Downloading HLS:', target, '\n  Referer:', ref);
                   const out = path.join('downloads', `${id}${h > 1 ? '_' + h : ''}.mp4`);
-                  // اول با referer فریم پلیر، بعد با referer صفحه اصلی
                   if (downloadHls(target, ref, cookieStr, out) || (ref !== pageUrl && downloadHls(target, pageUrl, cookieStr, out))) {
                     ensure480(out); done = true; break;
                   }
