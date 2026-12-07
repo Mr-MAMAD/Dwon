@@ -1,0 +1,401 @@
+name: LuluStream Downloader
+
+on:
+  workflow_dispatch:
+    inputs:
+      urls:
+        description: 'Page URLs (space or newline separated)'
+        required: true
+        default: 'https://lulustream.com/qdoti70gsdct'
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          mkdir -p downloads
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          npm init -y
+          npm install playwright
+          npx playwright install --with-deps chromium
+
+      - name: Write script
+        shell: bash
+        run: |
+          cat > grab.js << 'EOF'
+          const { chromium } = require('playwright');
+          const { spawnSync } = require('child_process');
+          const fs = require('fs');
+          const path = require('path');
+
+          const FILE_RE = /\.(mp4|webm|mkv|mov|m4v)(\?|#|$)/i;
+          const HLS_RE = /\.m3u8(\?|#|$)/i;
+          const HLS_HINT_RE = /(m3u8|playlist|master|manifest|index|hls)/i;
+          const BAD_RE = /(doubleclick|googlesyndication|adservice|popads|\/ads?\/|\/ad_|preroll|banner)/i;
+          const urls = (process.env.URLS || '').split(/\s+/).filter(u => /^https?:\/\//.test(u));
+          const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+          const MIN_SIZE = 102400;
+          const TARGET_H = 480;
+
+          function pageId(u, i) {
+            try {
+              const last = path.basename(new URL(u).pathname);
+              return (last || `video_${i}`).replace(/[^\w.-]/g, '_');
+            } catch (e) { return `video_${i}`; }
+          }
+
+          async function downloadDirect(ctx, url, referer, out) {
+            try { fs.unlinkSync(out); } catch (e) {}
+            const origin = new URL(referer).origin;
+            const res = await ctx.request.get(url, {
+              headers: { Referer: referer, Origin: origin, Accept: '*/*' },
+              maxRedirects: 10,
+              timeout: 1800000
+            });
+            console.log('  Status:', res.status());
+            if (!res.ok()) return false;
+            const body = await res.body();
+            if (body.length < MIN_SIZE) { console.log('  Too small:', body.length); return false; }
+            fs.writeFileSync(out, body);
+            console.log(`  OK: ${out} (${body.length} bytes)`);
+            return true;
+          }
+
+          function downloadHls(url, referer, cookieStr, out) {
+            const origin = new URL(referer).origin;
+            try { fs.unlinkSync(out); } catch (e) {}
+            let headers = `Referer: ${referer}\r\nOrigin: ${origin}\r\n`;
+            if (cookieStr) headers += `Cookie: ${cookieStr}\r\n`;
+            const r = spawnSync('ffmpeg', [
+              '-y', '-loglevel', 'error',
+              '-user_agent', UA,
+              '-headers', headers,
+              '-allowed_segment_extensions', 'ALL',
+              '-extension_picky', '0',
+              '-i', url,
+              '-c', 'copy',
+              '-bsf:a', 'aac_adtstoasc',
+              out
+            ], { stdio: 'inherit' });
+            const exists = fs.existsSync(out);
+            const size = exists ? fs.statSync(out).size : 0;
+            if (r.status !== 0 || size < MIN_SIZE) {
+              console.log('  HLS failed or too small:', size);
+              if (exists) fs.unlinkSync(out);
+              return false;
+            }
+            console.log(`  OK: ${out} (${size} bytes)`);
+            return true;
+          }
+
+          function getHeight(file) {
+            const r = spawnSync('ffprobe', [
+              '-v', 'error', '-select_streams', 'v:0',
+              '-show_entries', 'stream=height', '-of', 'csv=p=0', file
+            ], { encoding: 'utf8' });
+            const h = parseInt((r.stdout || '').trim(), 10);
+            return isNaN(h) ? 0 : h;
+          }
+
+          function ensure480(file) {
+            const h = getHeight(file);
+            console.log('  Video height:', h);
+            if (h === 0 || h === TARGET_H) return file;
+            console.log(`  Converting ${h}p -> ${TARGET_H}p ...`);
+            const parsed = path.parse(file);
+            const tmp = path.join(parsed.dir, `${parsed.name}.tmp480.mp4`);
+            const final = path.join(parsed.dir, `${parsed.name}.mp4`);
+            try { fs.unlinkSync(tmp); } catch (e) {}
+            const r = spawnSync('ffmpeg', [
+              '-y', '-loglevel', 'error', '-i', file,
+              '-vf', `scale=-2:${TARGET_H}`,
+              '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
+              '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+              '-movflags', '+faststart', tmp
+            ], { stdio: 'inherit' });
+            const size = fs.existsSync(tmp) ? fs.statSync(tmp).size : 0;
+            if (r.status !== 0 || size < MIN_SIZE) {
+              console.log('  Conversion failed, keeping original file.');
+              try { fs.unlinkSync(tmp); } catch (e) {}
+              return file;
+            }
+            fs.unlinkSync(file);
+            fs.renameSync(tmp, final);
+            console.log(`  Converted OK: ${final} (${size} bytes)`);
+            return final;
+          }
+
+          (async () => {
+            const browser = await chromium.launch({
+              headless: true,
+              args: ['--autoplay-policy=no-user-gesture-required', '--no-sandbox', '--disable-blink-features=AutomationControlled']
+            });
+            let success = 0;
+
+            for (let i = 0; i < urls.length; i++) {
+              const pageUrl = urls[i];
+              console.log(`\n[${i + 1}] ${pageUrl}`);
+              const ctx = await browser.newContext({
+                userAgent: UA,
+                viewport: { width: 1280, height: 720 },
+                locale: 'en-US'
+              });
+              await ctx.addInitScript(() => {
+                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+              });
+
+              try {
+                const direct = [];
+                const hls = [];
+                const seen = new Set();
+                const refererOf = new Map();
+
+                const add = (u, why, ref) => {
+                  if (!u || seen.has(u) || !/^https?:/i.test(u)) return;
+                  if (BAD_RE.test(u)) return;
+                  if (HLS_RE.test(u)) { seen.add(u); hls.push(u); refererOf.set(u, ref || pageUrl); console.log(`  Found HLS (${why}):`, u); }
+                  else if (FILE_RE.test(u)) { seen.add(u); direct.push(u); refererOf.set(u, ref || pageUrl); console.log(`  Found file (${why}):`, u); }
+                };
+
+                const page = await ctx.newPage();
+
+                // بستن پاپ‌آپ‌ها
+                ctx.on('page', async p => {
+                  if (p !== page) { console.log('  Closing popup:', p.url()); await p.close().catch(() => {}); }
+                });
+
+                page.on('request', r => {
+                  let ref = pageUrl;
+                  try { const f = r.frame(); if (f && f.url() && f.url() !== 'about:blank') ref = f.url(); } catch (e) {}
+                  add(r.url(), 'request', ref);
+                });
+
+                page.on('response', async r => {
+                  try {
+                    const url = r.url();
+                    const ct = (r.headers()['content-type'] || '').toLowerCase();
+                    let ref = pageUrl;
+                    try { const f = r.request().frame(); if (f && f.url() && f.url() !== 'about:blank') ref = f.url(); } catch (e) {}
+                    if (ct.startsWith('video/')) add(url, 'content-type', ref);
+                    if (ct.includes('mpegurl')) {
+                      if (!seen.has(url) && !BAD_RE.test(url)) { seen.add(url); hls.push(url); refererOf.set(url, ref); console.log('  Found HLS (mpegurl):', url); }
+                      return;
+                    }
+                    const skipType = ct.startsWith('image/') || ct.startsWith('video/') || ct.includes('html') || ct.includes('javascript') || ct.includes('css') || ct.includes('font');
+                    if (!seen.has(url) && !skipType && HLS_HINT_RE.test(url) && r.status() === 200 && !BAD_RE.test(url)) {
+                      const len = parseInt(r.headers()['content-length'] || '0', 10);
+                      if (len === 0 || len < 200000) {
+                        const txt = await r.text().catch(() => '');
+                        if (txt.trimStart().startsWith('#EXTM3U')) {
+                          seen.add(url); hls.push(url); refererOf.set(url, ref);
+                          console.log('  Found HLS (body sniff):', url);
+                        }
+                      }
+                    }
+                  } catch (e) {}
+                });
+
+                const readFromDom = async () => {
+                  for (const frame of page.frames()) {
+                    try {
+                      const base = frame.url() || pageUrl;
+                      const vals = await frame.evaluate(() => {
+                        const out = [];
+                        document.querySelectorAll('video, video source, source').forEach(v => {
+                          out.push(v.getAttribute('src'));
+                          out.push(v.currentSrc);
+                        });
+                        document.querySelectorAll('meta[itemprop="contentUrl"], meta[property="og:video"], meta[property="og:video:url"]').forEach(m => out.push(m.content));
+                        document.querySelectorAll('a[download]').forEach(a => out.push(a.href));
+                        return out.filter(Boolean);
+                      });
+                      vals.forEach(s => { try { add(new URL(s, base).href, 'dom', base); } catch (e) {} });
+                    } catch (e) {}
+                  }
+                };
+
+                const tryPlay = async () => {
+                  for (const frame of page.frames()) {
+                    try {
+                      await frame.evaluate(() => {
+                        document.querySelectorAll('video').forEach(v => { v.muted = true; v.play().catch(() => {}); });
+                      });
+                      for (const sel of ['.vjs-big-play-button', '.jw-icon-display', '.jw-display-icon-container', '.plyr__control--overlaid', '.play-button', '.play-btn', '.play', '#play', '[class*="play" i]', '[id*="play" i]', 'video']) {
+                        const el = await frame.$(sel);
+                        if (el) await el.click({ timeout: 1500, force: true }).catch(() => {});
+                      }
+                    } catch (e) {}
+                  }
+                  await page.mouse.click(640, 360).catch(() => {});
+                };
+
+                // پخش را امتحان کن تا لینک ویدیو در شبکه ظاهر شود
+                const hunt = async (rounds) => {
+                  await readFromDom();
+                  for (let t = 0; t < rounds && hls.length === 0; t++) {
+                    await tryPlay();
+                    await page.waitForTimeout(4000);
+                    await readFromDom();
+                  }
+                  if (hls.length > 0) {
+                    await page.waitForTimeout(3000);
+                    await readFromDom();
+                  }
+                };
+
+                const resp = await page.goto(pageUrl, { waitUntil: 'load', timeout: 90000 }).catch(e => { console.log('  goto error:', e.message); return null; });
+                console.log('  Page status:', resp ? resp.status() : 'none');
+                console.log('  Final page URL:', page.url());
+                console.log('  Title:', await page.title().catch(() => '?'));
+                await page.waitForTimeout(5000);
+
+                await hunt(4);
+
+                // اگر چیزی پیدا نشد: لینک embed پلیر را پیدا کن و مستقیم باز کن
+                if (hls.length === 0) {
+                  const embeds = new Set();
+                  for (const f of page.frames()) {
+                    const fu = f.url();
+                    if (/\/(e|embed|v)\/[a-z0-9]+/i.test(fu) && fu !== page.url()) embeds.add(fu);
+                  }
+                  const fromDom = await page.evaluate(() => {
+                    const o = [];
+                    document.querySelectorAll('iframe[src], a[href]').forEach(e => {
+                      const s = e.src || e.href;
+                      if (s && /\/(e|embed)\/[a-z0-9]+/i.test(s)) o.push(s);
+                    });
+                    return o;
+                  }).catch(() => []);
+                  fromDom.forEach(s => embeds.add(s));
+
+                  for (const embed of embeds) {
+                    if (hls.length > 0) break;
+                    console.log('  Trying embed page:', embed);
+                    await page.goto(embed, { waitUntil: 'load', timeout: 90000, referer: pageUrl }).catch(e => console.log('  goto error:', e.message));
+                    console.log('  Embed title:', await page.title().catch(() => '?'));
+                    await page.waitForTimeout(5000);
+                    await hunt(5);
+                  }
+                }
+
+                // جستجو در HTML و اسکریپت‌ها
+                if (hls.length === 0 && direct.length === 0) {
+                  for (const frame of page.frames()) {
+                    try {
+                      const base = frame.url() || pageUrl;
+                      const html = (await frame.content()).replace(/\\\//g, '/').replace(/\\u0026/g, '&').replace(/&amp;/g, '&');
+                      const m = html.match(/https?:\/\/[^"'\s<>\\]+\.(?:mp4|m3u8|webm|mkv|mov|m4v)[^"'\s<>\\]*/gi) || [];
+                      m.forEach(s => add(s, 'html', base));
+                    } catch (e) {}
+                  }
+                }
+
+                if (hls.length === 0 && direct.length === 0) {
+                  console.log('  No video stream found.');
+                  const text = await page.evaluate(() => document.body ? document.body.innerText.slice(0, 500) : '').catch(() => '');
+                  console.log('  Page text start:\n' + text);
+                  console.log('  Frames:', page.frames().map(f => f.url()).join(' | '));
+                  fs.mkdirSync('debug', { recursive: true });
+                  await page.screenshot({ path: `debug/page_${i + 1}.png`, fullPage: true }).catch(() => {});
+                  fs.writeFileSync(`debug/page_${i + 1}.html`, await page.content().catch(() => ''));
+                  await ctx.close();
+                  continue;
+                }
+
+                const cookies = await ctx.cookies().catch(() => []);
+                const cookieStr = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+                const id = pageId(pageUrl, i + 1);
+                let done = false;
+
+                hls.sort((a, b) => (/master/i.test(b) ? 1 : 0) - (/master/i.test(a) ? 1 : 0));
+
+                let h = 0;
+                for (const target of hls) {
+                  h++;
+                  const ref = refererOf.get(target) || pageUrl;
+                  console.log('  Downloading HLS:', target, '\n  Referer:', ref);
+                  const out = path.join('downloads', `${id}${h > 1 ? '_' + h : ''}.mp4`);
+                  if (downloadHls(target, ref, cookieStr, out) || (ref !== pageUrl && downloadHls(target, pageUrl, cookieStr, out))) {
+                    ensure480(out); done = true; break;
+                  }
+                }
+
+                if (!done) {
+                  let k = 0;
+                  for (const target of direct) {
+                    k++;
+                    const ref = refererOf.get(target) || pageUrl;
+                    console.log('  Downloading direct file:', target);
+                    const out = path.join('downloads', `${id}_direct${k}.mp4`);
+                    if (await downloadDirect(ctx, target, ref, out).catch(e => { console.log('  Error:', e.message); return false; })) {
+                      ensure480(out); done = true; break;
+                    }
+                  }
+                }
+
+                if (done) success++;
+                else console.log('  All candidates failed.');
+              } catch (e) {
+                console.log('  Error:', e.message);
+              }
+              await ctx.close();
+            }
+
+            await browser.close();
+            console.log(`\nSuccess: ${success} / ${urls.length}`);
+            process.exit(success > 0 ? 0 : 1);
+          })();
+          EOF
+
+      - name: Find and download
+        id: grab
+        continue-on-error: true
+        env:
+          URLS: ${{ github.event.inputs.urls }}
+        run: node grab.js
+
+      - name: Upload debug files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug
+          path: debug/
+          if-no-files-found: ignore
+
+      - name: Clean empty files
+        id: clean
+        if: always()
+        run: |
+          mkdir -p downloads
+          find downloads -type f -size -1c -print -delete
+          find downloads -type f -size -100k -print -delete
+          ls -lh downloads/ || true
+          if [ -n "$(find downloads -type f | head -1)" ]; then
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Release
+        if: steps.clean.outputs.has_files == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: lulustream-${{ github.run_number }}
+          files: downloads/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fail if nothing downloaded
+        if: steps.clean.outputs.has_files != 'true'
+        run: |
+          echo "No valid file was downloaded."
+          exit 1
