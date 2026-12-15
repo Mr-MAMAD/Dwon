@@ -1,0 +1,309 @@
+name: Split Large Release Assets (Multi)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_urls:
+        description: 'لینک ریلیز یا ریپو (چندتا؛ با فاصله، کاما یا ; جدا کنید). مثال: https://github.com/a/b/releases/tag/v1 یا owner/repo'
+        required: true
+        type: string
+      all_releases:
+        description: 'اگر فعال باشد، برای هر آدرس ریپو (owner/repo یا github.com/owner/repo) تمام ریلیزهایش بررسی می‌شود'
+        required: true
+        default: false
+        type: boolean
+      max_releases:
+        description: 'حداکثر تعداد ریلیز (جدیدترین‌ها) برای هر ریپو در حالت بررسی همه'
+        required: true
+        default: '50'
+        type: string
+      skip_existing:
+        description: 'ریلیزهایی که قبلا در همین ریپو split-... برایشان ساخته شده رد شوند (فقط مقصد release)'
+        required: true
+        default: true
+        type: boolean
+      min_size_mb:
+        description: 'هر فایلی (از جمله ویدیو) بزرگ‌تر از این حجم (مگابایت) تقسیم می‌شود'
+        required: true
+        default: '100'
+        type: string
+      parts:
+        description: 'تعداد پارت‌ها'
+        required: true
+        default: '4'
+        type: string
+      archive_format:
+        description: 'فرمت آرشیو چندبخشی'
+        required: true
+        default: 'zip'
+        type: choice
+        options:
+          - zip   # file.zip.001 ... (با 7-Zip / WinRAR)
+          - rar   # file.part1.rar ... (با WinRAR / 7-Zip)
+      name_filter:
+        description: 'فیلتر اختیاری روی اسم فایل (regex، مثلا \.(mp4|mkv)$). خالی = همه فایل‌ها'
+        required: false
+        default: ''
+        type: string
+      destination:
+        description: 'مقصد خروجی'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release   # یک ریلیز جدید در همین ریپو برای هر ریلیز مبدا
+          - artifact  # Actions Artifact (۷ روز)
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+      has_work: ${{ steps.m.outputs.has_work }}
+    steps:
+      - id: m
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URLS: ${{ inputs.release_urls }}
+          ALL: ${{ inputs.all_releases }}
+          MAX: ${{ inputs.max_releases }}
+          MIN_MB: ${{ inputs.min_size_mb }}
+          NAME_FILTER: ${{ inputs.name_filter }}
+          SKIP: ${{ inputs.skip_existing }}
+          DEST: ${{ inputs.destination }}
+        run: |
+          set -euo pipefail
+          [[ "$MAX" =~ ^[0-9]+$ ]] || { echo "::error::max_releases باید عدد باشد"; exit 1; }
+          min_bytes=$(( MIN_MB * 1024 * 1024 ))
+
+          items="$(printf '%s' "$URLS" | tr ',;' '  ' | xargs -n1 | awk '!seen[$0]++')"
+          [ -n "$items" ] || { echo "::error::هیچ لینکی داده نشده"; exit 1; }
+
+          out=""
+          while IFS= read -r u; do
+            clean="${u%%\?*}"; clean="${clean%/}"
+            repo=""
+            if [ "$ALL" = "true" ]; then
+              if [[ "$clean" =~ github\.com/([^/]+)/([^/]+)(/releases)?$ ]]; then
+                repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+              elif [[ "$clean" =~ ^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$ ]]; then
+                repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+              fi
+              repo="${repo%.git}"
+            fi
+
+            if [ -z "$repo" ]; then
+              out+="$u"$'\n'
+              continue
+            fi
+
+            echo "::group::Scanning all releases of $repo"
+            gh api --paginate "repos/$repo/releases?per_page=100" \
+              | jq -r --argjson min "$min_bytes" --arg re "$NAME_FILTER" '
+                  .[]
+                  | select(.draft | not)
+                  | select([.assets[]
+                            | select(.size > $min)
+                            | select($re == "" or (.name | test($re)))] | length > 0)
+                  | .tag_name' \
+              | head -n "$MAX" > "tags.txt" || true
+            echo "Releases with large files: $(wc -l < tags.txt)"
+
+            while IFS= read -r tag; do
+              [ -n "$tag" ] || continue
+              if [ "$SKIP" = "true" ] && [ "$DEST" = "release" ]; then
+                safe="$(echo "${repo}-${tag}" | tr '/ :' '---')"
+                if gh release view "split-${safe}" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                  echo "skip (already split): $repo @ $tag"
+                  continue
+                fi
+              fi
+              enc="$(jq -rn --arg t "$tag" '$t | @uri')"
+              out+="https://github.com/$repo/releases/tag/$enc"$'\n'
+              echo "queued: $repo @ $tag"
+            done < tags.txt
+            echo "::endgroup::"
+          done <<< "$items"
+
+          out="$(printf '%s' "$out" | awk 'NF && !seen[$0]++' | head -n 256)"
+          if [ -z "$out" ]; then
+            echo "::warning::هیچ ریلیزی برای پردازش پیدا نشد."
+            echo "has_work=false" >> "$GITHUB_OUTPUT"
+            echo 'matrix=[]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "has_work=true" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(printf '%s\n' "$out" | jq -R -s -c 'split("\n") | map(select(length>0))')" >> "$GITHUB_OUTPUT"
+          echo "Releases to process:"; printf '%s\n' "$out"
+
+  split:
+    needs: prepare
+    if: needs.prepare.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    name: ${{ matrix.url }}
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        url: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_URL: ${{ matrix.url }}
+      PARTS: ${{ inputs.parts }}
+      MIN_MB: ${{ inputs.min_size_mb }}
+      NAME_FILTER: ${{ inputs.name_filter }}
+      FORMAT: ${{ inputs.archive_format }}
+    steps:
+      - name: Parse release URL
+        id: parse
+        run: |
+          set -euo pipefail
+          url="${RELEASE_URL%%\?*}"
+          url="${url%/}"
+          repo=""; tag=""; only_file=""
+
+          if [[ "$url" =~ github\.com/([^/]+)/([^/]+)/releases/tag/([^/]+)$ ]]; then
+            repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"; tag="${BASH_REMATCH[3]}"
+          elif [[ "$url" =~ github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/(.+)$ ]]; then
+            repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"; tag="${BASH_REMATCH[3]}"; only_file="${BASH_REMATCH[4]}"
+          elif [[ "$url" =~ github\.com/([^/]+)/([^/]+)/releases(/latest)?$ ]]; then
+            repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+          elif [[ "$url" =~ ^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$ ]]; then
+            repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+          else
+            echo "::error::لینک ریلیز قابل شناسایی نیست: $RELEASE_URL"; exit 1
+          fi
+
+          dec() { python3 -c 'import sys,urllib.parse;print(urllib.parse.unquote(sys.argv[1]))' "$1"; }
+          [ -n "$tag" ] && tag="$(dec "$tag")"
+          [ -n "$only_file" ] && only_file="$(dec "$only_file")"
+
+          [[ "$PARTS" =~ ^[0-9]+$ ]] && [ "$PARTS" -ge 2 ] || { echo "::error::تعداد پارت باید عدد >= 2 باشد"; exit 1; }
+
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "only_file=$only_file" >> "$GITHUB_OUTPUT"
+          echo "Repo: $repo | Tag: ${tag:-latest} | File: ${only_file:-all}"
+
+      - name: Install archivers
+        run: |
+          sudo apt-get update -qq
+          if [ "$FORMAT" = "rar" ]; then
+            sudo apt-get install -y -qq rar
+          else
+            sudo apt-get install -y -qq p7zip-full
+          fi
+
+      - name: Download & split large assets
+        id: split
+        env:
+          REPO: ${{ steps.parse.outputs.repo }}
+          TAG: ${{ steps.parse.outputs.tag }}
+          ONLY_FILE: ${{ steps.parse.outputs.only_file }}
+        run: |
+          set -euo pipefail
+          mkdir -p work parts
+          min_bytes=$(( MIN_MB * 1024 * 1024 ))
+
+          if [ -n "$TAG" ]; then
+            info="$(gh release view "$TAG" -R "$REPO" --json tagName,assets)"
+          else
+            info="$(gh release view -R "$REPO" --json tagName,assets)"
+          fi
+          real_tag="$(jq -r .tagName <<<"$info")"
+          safe="$(echo "${REPO}-${real_tag}" | tr '/ :' '---')"
+          echo "real_tag=$real_tag" >> "$GITHUB_OUTPUT"
+          echo "safe=$safe" >> "$GITHUB_OUTPUT"
+
+          jq -r --argjson min "$min_bytes" --arg only "$ONLY_FILE" --arg re "$NAME_FILTER" '
+            .assets[]
+            | select(.size > $min)
+            | select($only == "" or .name == $only)
+            | select($re == "" or (.name | test($re)))
+            | .name' <<<"$info" > list.txt
+
+          if [ ! -s list.txt ]; then
+            echo "::warning::$REPO @ $real_tag: هیچ فایلی بزرگ‌تر از ${MIN_MB}MB (با فیلترهای داده‌شده) پیدا نشد."
+            echo "count=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          count=0
+          while IFS= read -r name; do
+            echo "::group::$name"
+            gh release download "$real_tag" -R "$REPO" -p "$name" -D work --clobber
+            f="work/$name"
+
+            ( cd work && sha256sum "$name" ) > "parts/$name.sha256"
+
+            size=$(stat -c %s "$f")
+            # حجم هر پارت = یک‌چهارم + 1MB حاشیه، تا دقیقا N پارت ساخته شود
+            vol=$(( (size + PARTS - 1) / PARTS + 1048576 ))
+            if [ "$FORMAT" = "rar" ]; then
+              rar a -m0 -ep -v${vol}b "parts/$name.rar" "$f" > /dev/null
+            else
+              # بدون فشرده‌سازی (store)؛ ویدیو و فایل‌های فشرده کوچک‌تر نمی‌شوند
+              7z a -tzip -mx=0 -v${vol}b "parts/$name.zip" "$f" > /dev/null
+            fi
+            rm -f "$f"   # آزاد کردن فضای دیسک
+
+            ls -lh parts/"$name".*
+            n=$(ls parts/"$name".* | grep -vc '\.sha256$' || true)
+            [ "$n" -eq "$PARTS" ] || echo "::warning::$name به $n پارت تقسیم شد (نه $PARTS)"
+            count=$((count+1))
+            echo "::endgroup::"
+          done < list.txt
+
+          cat > parts/JOIN.txt <<EOF
+          نیازی به ترکیب دستی نیست. همه پارت‌ها را در یک پوشه بگذارید و فقط پارت اول را باز کنید:
+
+          ZIP : فایل NAME.zip.001 را با 7-Zip (یا WinRAR) باز و Extract کنید.
+          RAR : فایل NAME.part1.rar را با WinRAR یا 7-Zip باز و Extract کنید.
+
+          خط فرمان:
+            zip  : 7z x NAME.zip.001
+            rar  : unrar x NAME.part1.rar
+
+          بررسی سلامت فایل استخراج‌شده:
+            sha256sum -c NAME.sha256
+          EOF
+          sed -i 's/^          //' parts/JOIN.txt
+
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          df -h . | tail -1
+
+      - name: Upload as artifact
+        if: steps.split.outputs.count != '0' && inputs.destination == 'artifact'
+        uses: actions/upload-artifact@v4
+        with:
+          name: split-${{ steps.split.outputs.safe }}
+          path: parts/
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload to a new release in this repo
+        if: steps.split.outputs.count != '0' && inputs.destination == 'release'
+        env:
+          SRC_TAG: ${{ steps.split.outputs.real_tag }}
+          SRC_REPO: ${{ steps.parse.outputs.repo }}
+          SAFE: ${{ steps.split.outputs.safe }}
+        run: |
+          set -euo pipefail
+          new_tag="split-${SAFE}"
+
+          if ! gh release view "$new_tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$new_tag" -R "$GITHUB_REPOSITORY" \
+              --title "Split: $SRC_REPO @ $SRC_TAG" \
+              --notes "پارت‌های تقسیم‌شده از https://github.com/$SRC_REPO/releases/tag/$SRC_TAG — راهنمای ترکیب در JOIN.txt"
+          fi
+
+          for f in parts/*; do
+            echo "Uploading $f"
+            gh release upload "$new_tag" "$f" -R "$GITHUB_REPOSITORY" --clobber
+          done
+
+          echo "### ✅ $SRC_REPO @ $SRC_TAG" >> "$GITHUB_STEP_SUMMARY"
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$new_tag" >> "$GITHUB_STEP_SUMMARY"
