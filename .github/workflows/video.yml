@@ -3,6 +3,15 @@ name: video-to-telegram
 on:
   workflow_dispatch:
     inputs:
+      video_url:
+        description: "لینک مستقیم ویدیو (خالی = خواندن از jobs.txt)"
+        type: string
+      subtitle_url:
+        description: "لینک زیرنویس (اختیاری)"
+        type: string
+      file_name:
+        description: "نام فایل خروجی (اختیاری)"
+        type: string
       codec:
         description: "کدک (x265 حجم کمتر، x264 سازگاری بیشتر)"
         type: choice
@@ -28,6 +37,9 @@ jobs:
       - name: Encode and upload
         env:
           CODEC: ${{ inputs.codec || 'libx265' }}
+          VIDEO_URL: ${{ inputs.video_url }}
+          SUBTITLE_URL: ${{ inputs.subtitle_url }}
+          FILE_NAME: ${{ inputs.file_name }}
           WATERMARK: ${{ vars.WATERMARK }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
