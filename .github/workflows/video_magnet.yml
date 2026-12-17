@@ -1,4 +1,4 @@
-name: video-to-telegram
+name: video-to-telegram-magnet
 
 on:
   workflow_dispatch:
