@@ -1,0 +1,56 @@
+name: video-to-telegram
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "لینک مستقیم یا مگنت تورنت ویدیو (خالی = خواندن از jobs.txt)"
+        type: string
+      subtitle_url:
+        description: "لینک زیرنویس (اختیاری)"
+        type: string
+      file_name:
+        description: "نام فایل خروجی (اختیاری)"
+        type: string
+      codec:
+        description: "کدک (x265 حجم کمتر، x264 سازگاری بیشتر)"
+        type: choice
+        options: [libx265, libx264]
+        default: libx265
+  push:
+    paths: [jobs.txt]
+
+concurrency: video-encode
+
+jobs:
+  encode:
+    runs-on: self-hosted
+    timeout-minutes: 1440
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          if [ "$(id -u)" -eq 0 ]; then
+            apt-get update
+            apt-get install -y aria2 p7zip-full unar
+          else
+            sudo apt-get update
+            sudo apt-get install -y aria2 p7zip-full unar
+          fi
+          python3 -m venv .venv
+          .venv/bin/pip install -q "telethon>=1.36,<2"
+
+      - name: Encode and upload
+        env:
+          CODEC: ${{ inputs.codec || 'libx265' }}
+          VIDEO_URL: ${{ inputs.video_url }}
+          SUBTITLE_URL: ${{ inputs.subtitle_url }}
+          FILE_NAME: ${{ inputs.file_name }}
+          WATERMARK: ${{ vars.WATERMARK }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_SESSION: ${{ secrets.TELEGRAM_SESSION }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: .venv/bin/python process.py
