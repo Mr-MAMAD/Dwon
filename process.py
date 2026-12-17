@@ -78,8 +78,12 @@ def main():
     from telethon.sync import TelegramClient
     from telethon.sessions import StringSession
 
-    lines = [l.strip() for l in Path("jobs.txt").read_text(encoding="utf-8-sig").splitlines()]
-    lines = [l for l in lines if l and not l.startswith("#")]
+    single = os.getenv("VIDEO_URL", "").strip()
+    if single:  # اجرای تک فایل از صفحه‌ی Actions
+        lines = ["|".join([single, os.getenv("SUBTITLE_URL", ""), os.getenv("FILE_NAME", "")])]
+    else:
+        lines = [l.strip() for l in Path("jobs.txt").read_text(encoding="utf-8-sig").splitlines()]
+        lines = [l for l in lines if l and not l.startswith("#")]
     if not lines:
         print("jobs.txt خالی است")
         return
