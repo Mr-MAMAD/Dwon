@@ -3,7 +3,7 @@ from pathlib import Path
 from urllib.parse import urlparse, unquote
 
 CODEC = os.getenv("CODEC", "libx265")
-CRF = {"libx265": {1080: 22, 720: 23}, "libx264": {1080: 20, 720: 21}}
+CRF = {"libx265": {1080: 25, 720: 25}, "libx264": {1080: 20, 720: 21}}
 SIZES = {1080: (1920, 1080), 720: (1280, 720)}
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 LIMIT = 2000 * 1024 * 1024  # سقف حجم فایل برای ربات تلگرام
@@ -112,7 +112,7 @@ def encode(src, sub, out, height, watermark_file):
     if sub:
         cmd += ["-map", "1:0", "-c:s", "copy" if sub.suffix == ".ass" else "srt",
                 "-metadata:s:s:0", "language=per", "-disposition:s:0", "default"]
-    cmd += ["-vf", vf, "-c:v", CODEC, "-crf", str(CRF[CODEC][height]), "-preset", "medium",
+    cmd += ["-vf", vf, "-c:v", CODEC, "-crf", str(CRF[CODEC][height]), "-preset", "faster",
             "-pix_fmt", "yuv420p", "-c:a", "copy", str(out)]
     subprocess.run(cmd, check=True)
 
