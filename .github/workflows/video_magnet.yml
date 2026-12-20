@@ -1,3 +1,4 @@
+
 name: video-to-telegram-magnet
 
 on:
@@ -17,29 +18,40 @@ on:
         type: choice
         options: [libx265, libx264]
         default: libx265
-  push:
-    paths: [jobs.txt]
 
-concurrency: video-encode
+  push:
+    paths:
+      - jobs.txt
+
+permissions:
+  contents: read
+
+concurrency:
+  group: video-encode
+  queue: max
 
 jobs:
   encode:
     runs-on: ubuntu-latest
-    timeout-minutes: 1440
+    timeout-minutes: 360
+
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: |
-          if [ "$(id -u)" -eq 0 ]; then
-            apt-get update
-            apt-get install -y aria2 p7zip-full unar
-          else
-            sudo apt-get update
-            sudo apt-get install -y aria2 p7zip-full unar
-          fi
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg aria2 p7zip-full unar
+
           python3 -m venv .venv
           .venv/bin/pip install -q "telethon>=1.36,<2"
+
+      - name: Check installed tools
+        run: |
+          ffmpeg -version
+          aria2c --version
+          7z
+          unar -v
 
       - name: Encode and upload
         env:
