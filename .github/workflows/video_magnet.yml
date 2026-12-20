@@ -24,7 +24,7 @@ concurrency: video-encode
 
 jobs:
   encode:
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     timeout-minutes: 1440
     steps:
       - uses: actions/checkout@v4
