@@ -60,6 +60,7 @@ jobs:
           SUBTITLE_URL: ${{ inputs.subtitle_url }}
           FILE_NAME: ${{ inputs.file_name }}
           WATERMARK: ${{ vars.WATERMARK }}
+          OUTPUT_TAG: ${{ vars.OUTPUT_TAG }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
           TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
