@@ -74,14 +74,17 @@ def download_magnet(url, dest):
 
     # اگر چند فایل ویدیویی وجود داشته باشد، بزرگ‌ترین فایل انتخاب می‌شود.
     source = max(videos, key=lambda path: path.stat().st_size)
+    original_name = source.stem
     source.replace(dest)
+    return original_name
 
 
 def download_video(url, dest):
     if url.lower().startswith("magnet:?"):
-        download_magnet(url, dest)
+        return download_magnet(url, dest)
     else:
         download(url, dest)
+        return None
 
 
 def to_utf8(path):
@@ -96,15 +99,47 @@ def to_utf8(path):
     raise ValueError("کدگذاری زیرنویس شناخته نشد")
 
 
-def encode(src, sub, out, height, watermark_file):
+def get_duration(src):
+    """مدت زمان ویدیو را برحسب ثانیه برمی‌گرداند."""
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(src),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return float(result.stdout.strip())
+
+
+def encode(src, sub, out, height, watermark_file, duration):
     w, h = SIZES[height]
+
     vf = (
         f"scale=w='min({w},iw)':h='min({h},ih)':force_original_aspect_ratio=decrease:"
         "force_divisible_by=2,"
+
+        # واترمارک اول: از دقیقه 2 تا 2:10
         f"drawtext=fontfile={FONT}:textfile={watermark_file}:expansion=none:"
         "fontsize=h/40:fontcolor=white@0.55:shadowcolor=black@0.5:shadowx=1:shadowy=1:"
-        "x=w-tw-h/50:y=h/50"
+        "x=h/50:y=h-th-h/50:"
+        "enable='between(t\\,120\\,130)'"
     )
+
+    # واترمارک دوم: از 10 دقیقه مانده به پایان تا 9 دقیقه و 50 ثانیه مانده به پایان
+    # برای ویدیوهای کوتاه‌تر از 10 دقیقه، این فیلتر اضافه نمی‌شود.
+    if duration >= 600:
+        vf += (
+            ","
+            f"drawtext=fontfile={FONT}:textfile={watermark_file}:expansion=none:"
+            "fontsize=h/40:fontcolor=white@0.55:shadowcolor=black@0.5:shadowx=1:shadowy=1:"
+            "x=h/50:y=h-th-h/50:"
+            f"enable='between(t\\,{duration-600:.3f}\\,{duration-590:.3f})'"
+        )
+
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-stats", "-y", "-i", str(src)]
     if sub:
         cmd += ["-i", str(sub)]
@@ -119,13 +154,27 @@ def encode(src, sub, out, height, watermark_file):
 
 def process(line, client, chat, watermark_file):
     video_url, sub_url, name = ([p.strip() for p in line.split("|")] + ["", ""])[:3]
-    name = name or Path(unquote(urlparse(video_url).path)).stem or "video"
-    name = re.sub(r'[\\/:*?"<>|]+', "_", name)[:100]
 
     with tempfile.TemporaryDirectory(dir=".") as tmp:
         tmp = Path(tmp).resolve()
         src = tmp / "source"
-        download_video(video_url, src)
+        downloaded_name = download_video(video_url, src)
+
+        # تعیین نام فایل خروجی:
+        # اولویت با نام دستی؛ سپس نام فایل تورنت؛ سپس نام فایل موجود در لینک مستقیم.
+        if not name:
+            name = downloaded_name or Path(unquote(urlparse(video_url).path)).stem or src.stem or "video"
+
+        # پاک‌سازی کاراکترهای غیرمجاز در نام فایل
+        name = re.sub(r'[\\/:*?"<>|]+', "_", name)
+
+        # اضافه کردن تگ ثابت به ابتدای نام فایل
+        tag = os.getenv("OUTPUT_TAG", "").strip()
+        tag = re.sub(r'[\\/:*?"<>|]+', "_", tag)
+        if tag:
+            name = f"[{tag}] {name}"
+
+        name = name[:100]
 
         sub = None
         if sub_url and sub_url != "-":
@@ -134,9 +183,12 @@ def process(line, client, chat, watermark_file):
             download(sub_url, sub)
             to_utf8(sub)
 
+        # مدت ویدیو فقط یک بار استخراج می‌شود و برای هر دو کیفیت استفاده می‌شود.
+        duration = get_duration(src)
+
         for height in (1080, 720):
             out = tmp / f"{name}.{height}p.mkv"
-            encode(src, sub, out, height, watermark_file)
+            encode(src, sub, out, height, watermark_file, duration)
             if out.stat().st_size > LIMIT:
                 raise ValueError(f"{out.name} بزرگ‌تر از 2GB است؛ مقدار CRF را بیشتر کنید")
             client.send_file(chat, str(out), caption=f"{name} | {height}p", force_document=True)
