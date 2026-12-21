@@ -39,18 +39,35 @@ jobs:
           set -euo pipefail
           work="$(mktemp -d)"
           mkdir "$work/files"
+          LIMIT=1000   # maximum assets per release
 
-          # All assets of all releases, except drafts and the target release itself
-          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '
+          # Wait and try again on errors such as GitHub rate limits
+          retry() {
+            local i
+            for i in $(seq 1 12); do
+              "$@" && return 0
+              echo "Attempt $i failed, waiting..." >&2
+              sleep $(( i < 10 ? i * 60 : 600 ))
+            done
+            return 1
+          }
+          list_releases() { gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq "$1" > "$2"; }
+          list_assets() { gh api --paginate "repos/$GH_REPO/releases/$1/assets?per_page=100" --jq '.[] | [.name, .size, (.digest // "-"), .state] | @tsv' > "$work/part.tsv"; }
+          download() { gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$1" > "$2"; }
+          part_tag() { if [ "$1" -eq 1 ]; then echo "$TARGET_TAG"; else echo "$TARGET_TAG-$1"; fi; }
+
+          # Source assets: skip drafts and our own collection releases (TAG, TAG-2, TAG-3, ...)
+          retry list_releases '
             .[]
             | select(.draft | not)
-            | select(.tag_name != env.TARGET_TAG)
-            | select(env.INCLUDE_PRE == "true" or (.prerelease | not))
             | .tag_name as $tag
+            | select($tag != env.TARGET_TAG)
+            | select((($tag | startswith(env.TARGET_TAG + "-")) and ($tag[(env.TARGET_TAG | length) + 1:] | test("^[0-9]+$"))) | not)
+            | select(env.INCLUDE_PRE == "true" or (.prerelease | not))
             | .assets[]
             | select(.state == "uploaded")
             | [.id, .size, (.digest // "-"), $tag, .name]
-            | @tsv' > "$work/assets.tsv"
+            | @tsv' "$work/assets.tsv"
 
           total=$(wc -l < "$work/assets.tsv")
           echo "Found $total assets"
@@ -58,54 +75,72 @@ jobs:
             echo "::warning::No assets found"
             exit 0
           fi
-          if [ "$total" -gt 1000 ]; then
-            echo "::error::A release can hold at most 1000 assets (found $total)"
-            exit 1
-          fi
 
-          if ! gh release view "$TARGET_TAG" >/dev/null 2>&1; then
-            gh release create "$TARGET_TAG" \
-              --title "$TITLE" \
-              --notes "Assets collected from all releases of this repository." \
-              --latest=false
-          fi
-
-          # Assets already in the target release (name, size, digest), to skip them on re-runs
-          release_id=$(gh api "repos/$GH_REPO/releases/tags/$TARGET_TAG" --jq '.id')
-          gh api --paginate "repos/$GH_REPO/releases/$release_id/assets?per_page=100" \
-            --jq '.[] | select(.state == "uploaded") | [.name, .size, (.digest // "-")] | @tsv' > "$work/existing.tsv"
+          # What is already in the collection releases
+          retry list_releases '.[] | [.tag_name, .id] | @tsv' "$work/releases.tsv"
+          declare -A exists count where old_size old_digest
+          while IFS=$'\t' read -r tag rid; do
+            part=0
+            if [ "$tag" = "$TARGET_TAG" ]; then
+              part=1
+            elif [[ "$tag" == "$TARGET_TAG-"* ]] && [[ "${tag#"$TARGET_TAG-"}" =~ ^[0-9]+$ ]]; then
+              part="${tag#"$TARGET_TAG-"}"
+            fi
+            [ "$part" -eq 0 ] && continue
+            exists[$part]=1
+            retry list_assets "$rid"
+            while IFS=$'\t' read -r name size digest state; do
+              count[$part]=$(( ${count[$part]:-0} + 1 ))
+              where[$name]=$part
+              if [ "$state" = "uploaded" ]; then
+                old_size[$name]=$size
+                old_digest[$name]=$digest
+              fi
+            done < "$work/part.tsv"
+          done < "$work/releases.tsv"
 
           # Releases are listed newest first: one file is kept per name
           declare -A seen seen_size
           same=()
           different=()
+          next=1
           while IFS=$'\t' read -r id size digest tag name; do
             if [ -n "${seen[$name]:-}" ]; then
               line="$name ($size bytes) from $tag, kept the one from ${seen[$name]} (${seen_size[$name]} bytes)"
-              if [ "$size" = "${seen_size[$name]}" ]; then
-                same+=("$line")
-              else
-                different+=("$line")
-              fi
+              if [ "$size" = "${seen_size[$name]}" ]; then same+=("$line"); else different+=("$line"); fi
               continue
             fi
             seen[$name]="$tag"
             seen_size[$name]="$size"
 
-            current=$(awk -F'\t' -v n="$name" '$1 == n { print $2 "\t" $3 }' "$work/existing.tsv")
-            if [ -n "$current" ]; then
-              IFS=$'\t' read -r old_size old_digest <<< "$current"
-              if [ "$old_size" = "$size" ] && { [ "$digest" = "-" ] || [ "$old_digest" = "$digest" ]; }; then
-                echo "Skip: $name"
-                continue
-              fi
+            if [ "${old_size[$name]:-}" = "$size" ] && { [ "$digest" = "-" ] || [ "${old_digest[$name]}" = "$digest" ]; }; then
+              echo "Skip: $name"
+              continue
             fi
 
-            echo "Copy: $tag / $name"
-            gh api -H "Accept: application/octet-stream" \
-              "repos/$GH_REPO/releases/assets/$id" > "$work/files/$name"
-            gh release upload "$TARGET_TAG" "$work/files/$name" --clobber
+            # An existing name stays in its release; a new one goes to the first release with free space
+            part="${where[$name]:-}"
+            if [ -z "$part" ]; then
+              while [ "${count[$next]:-0}" -ge "$LIMIT" ]; do next=$(( next + 1 )); done
+              part=$next
+              count[$part]=$(( ${count[$part]:-0} + 1 ))
+              where[$name]=$part
+            fi
+            target=$(part_tag "$part")
+
+            if [ -z "${exists[$part]:-}" ]; then
+              title="$TITLE"
+              if [ "$part" -gt 1 ]; then title="$TITLE ($part)"; fi
+              retry gh release create "$target" --title "$title" \
+                --notes "Assets collected from all releases of this repository." --latest=false
+              exists[$part]=1
+            fi
+
+            echo "Copy: $tag / $name -> $target"
+            retry download "$id" "$work/files/$name"
+            retry gh release upload "$target" "$work/files/$name" --clobber
             rm -f "$work/files/$name"
+            sleep 1
           done < "$work/assets.tsv"
 
           echo "===== Same name and same size (only one kept): ${#same[@]} ====="
