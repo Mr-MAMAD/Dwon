@@ -1,449 +1,120 @@
-
-name: Merge All Releases
+name: Collect all release assets
 
 on:
   workflow_dispatch:
     inputs:
-      source_url:
-        description: "Repository or Release URL"
-        required: true
-        type: string
-
       target_tag:
-        description: "New release tag"
+        description: "تگ ریلز تجمیعی"
         required: true
-        default: "merged-all"
-        type: string
-
-      target_name:
-        description: "New release name"
+        default: "all-assets"
+      title:
+        description: "عنوان ریلز تجمیعی"
         required: true
-        default: "All Releases Merged"
-        type: string
+        default: "All Release Assets"
+      include_prereleases:
+        description: "فایل‌های pre-release هم جمع شوند؟"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
 
+concurrency:
+  group: collect-release-assets
+  cancel-in-progress: false
+
 jobs:
-  merge:
+  collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
-
     steps:
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: pip install requests
-
-      - name: Merge All Releases
+      - name: Collect and upload assets
+        shell: bash
         env:
-          SOURCE_URL: ${{ inputs.source_url }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TARGET_TAG: ${{ inputs.target_tag }}
-          TARGET_NAME: ${{ inputs.target_name }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DEST_REPO: ${{ github.repository }}
-
+          TITLE: ${{ inputs.title }}
+          INCLUDE_PRE: ${{ inputs.include_prereleases }}
         run: |
-          python <<'PY'
-          import os
-          import sys
-          import requests
-
-          from pathlib import Path
-          from urllib.parse import urlparse, quote
-          from tempfile import TemporaryDirectory
-
-          API = "https://api.github.com"
-
-          # =====================================
-          # Configuration
-          # =====================================
-
-          source_url = os.environ["SOURCE_URL"].strip()
-          target_tag = os.environ["TARGET_TAG"].strip()
-          target_name = os.environ["TARGET_NAME"].strip()
-          repo = os.environ["DEST_REPO"]
-          token = os.environ["GITHUB_TOKEN"]
-
-          def fail(message):
-              print(f"\nERROR: {message}")
-              sys.exit(1)
-
-          headers = {
-              "Accept": "application/vnd.github+json",
-              "Authorization": f"Bearer {token}",
-              "X-GitHub-Api-Version": "2022-11-28"
-          }
-
-          session = requests.Session()
-
-          def check(response):
-              if not response.ok:
-                  fail(
-                      f"HTTP {response.status_code}: "
-                      f"{response.text[:1500]}"
-                  )
-              return response
-
-          # =====================================
-          # Validate repository URL
-          # =====================================
-
-          parsed = urlparse(source_url)
-
-          if parsed.hostname not in (
-              "github.com",
-              "www.github.com"
-          ):
-              fail("Invalid GitHub URL")
-
-          parts = parsed.path.strip("/").split("/")
-
-          if len(parts) < 2:
-              fail("Invalid repository URL")
-
-          source_repo = (
-              parts[0] + "/" +
-              parts[1].removesuffix(".git")
-          )
-
-          if source_repo.lower() != repo.lower():
-              fail(
-                  "Source repository must be the same "
-                  "repository where this workflow runs."
-              )
-
-          print("=" * 50)
-          print("GITHUB RELEASE MERGER")
-          print("=" * 50)
-
-          print(f"Repository: {repo}")
-          print(f"Target tag: {target_tag}")
-          print(f"Target name: {target_name}")
-
-          # =====================================
-          # Get all releases
-          # =====================================
-
-          print("\nFetching releases...")
-
-          releases = []
-          page = 1
-
-          while True:
-
-              response = check(session.get(
-                  f"{API}/repos/{repo}/releases",
-                  headers=headers,
-                  params={
-                      "per_page": 100,
-                      "page": page
-                  },
-                  timeout=60
-              ))
-
-              batch = response.json()
-
-              if not batch:
-                  break
-
-              releases.extend(batch)
-
-              print(
-                  f"Page {page}: "
-                  f"{len(batch)} releases"
-              )
-
-              page += 1
-
-          if not releases:
-              fail("No releases found")
-
-          print(f"\nTotal releases found: {len(releases)}")
-
-          # =====================================
-          # Collect assets
-          # =====================================
-
-          print("\nCollecting assets...")
-
-          assets = []
-          seen_names = set()
-          duplicates = []
-
-          for release in releases:
-
-              release_tag = release["tag_name"]
-
-              for asset in release.get("assets", []):
-
-                  if asset.get("state") != "uploaded":
-                      continue
-
-                  filename = asset["name"]
-
-                  if filename in seen_names:
-
-                      duplicates.append({
-                          "name": filename,
-                          "release": release_tag
-                      })
-
-                      print(
-                          f"SKIPPED DUPLICATE: {filename} "
-                          f"(Release: {release_tag})"
-                      )
-
-                      continue
-
-                  seen_names.add(filename)
-
-                  assets.append({
-                      "name": filename,
-                      "url": asset["url"],
-                      "size": asset["size"],
-                      "content_type": asset.get(
-                          "content_type",
-                          "application/octet-stream"
-                      ),
-                      "release": release_tag
-                  })
-
-          if not assets:
-              fail("No unique assets found")
-
-          total_size = sum(
-              asset["size"] for asset in assets
-          )
-
-          print("\nAsset summary:")
-          print(f"Unique assets: {len(assets)}")
-          print(f"Duplicates skipped: {len(duplicates)}")
-          print(
-              f"Total download size: "
-              f"{total_size / 1024**3:.2f} GB"
-          )
-
-          # =====================================
-          # Check target release
-          # =====================================
-
-          print("\nChecking target release...")
-
-          existing = session.get(
-              f"{API}/repos/{repo}/releases/tags/"
-              f"{quote(target_tag, safe='')}",
-              headers=headers,
-              timeout=60
-          )
-
-          if existing.status_code == 200:
-              fail(
-                  f"Target release already exists: "
-                  f"{target_tag}"
-              )
-
-          if existing.status_code != 404:
-              check(existing)
-
-          # =====================================
-          # Download assets
-          # =====================================
-
-          with TemporaryDirectory() as temp:
-
-              temp = Path(temp)
-              downloaded = []
-
-              print("\nDownloading assets...")
-
-              for index, asset in enumerate(assets, 1):
-
-                  filename = asset["name"]
-                  filepath = temp / f"asset_{index}"
-
-                  print(
-                      f"\n[{index}/{len(assets)}] "
-                      f"Downloading: {filename}"
-                  )
-
-                  download_headers = {
-                      **headers,
-                      "Accept": "application/octet-stream"
-                  }
-
-                  with session.get(
-                      asset["url"],
-                      headers=download_headers,
-                      stream=True,
-                      timeout=(30, 600)
-                  ) as response:
-
-                      check(response)
-
-                      with open(filepath, "wb") as f:
-
-                          for chunk in response.iter_content(
-                              chunk_size=8 * 1024 * 1024
-                          ):
-
-                              if chunk:
-                                  f.write(chunk)
-
-                  actual_size = filepath.stat().st_size
-
-                  if actual_size != asset["size"]:
-                      fail(
-                          f"Size mismatch: {filename}\n"
-                          f"Expected: {asset['size']}\n"
-                          f"Received: {actual_size}"
-                      )
-
-                  downloaded.append({
-                      "path": filepath,
-                      "name": filename,
-                      "content_type": asset["content_type"]
-                  })
-
-                  print(
-                      f"Downloaded successfully: {filename}"
-                  )
-
-              print("\nAll assets downloaded successfully.")
-
-              # =====================================
-              # Create release description
-              # =====================================
-
-              body = (
-                  "Automatically merged GitHub releases.\n\n"
-                  f"Total original releases: {len(releases)}\n"
-                  f"Unique assets uploaded: {len(downloaded)}\n"
-                  f"Duplicate assets skipped: {len(duplicates)}\n\n"
-                  "Original releases:\n"
-              )
-
-              for release in releases:
-
-                  body += (
-                      f"\n- {release['name']} "
-                      f"({release['tag_name']})"
-                  )
-
-              if duplicates:
-
-                  body += "\n\nDuplicate files skipped:\n"
-
-                  for item in duplicates:
-
-                      body += (
-                          f"\n- {item['name']} "
-                          f"(Release: {item['release']})"
-                      )
-
-              # =====================================
-              # Create new release
-              # =====================================
-
-              print("\nCreating merged release...")
-
-              response = check(session.post(
-                  f"{API}/repos/{repo}/releases",
-                  headers=headers,
-                  json={
-                      "tag_name": target_tag,
-                      "name": target_name,
-                      "body": body,
-                      "draft": False,
-                      "prerelease": False
-                  },
-                  timeout=60
-              ))
-
-              new_release = response.json()
-
-              upload_url = (
-                  new_release["upload_url"].split("{")[0]
-              )
-
-              print(
-                  f"Release created: "
-                  f"{new_release['html_url']}"
-              )
-
-              # =====================================
-              # Upload assets
-              # =====================================
-
-              print("\nUploading assets...")
-
-              uploaded = 0
-
-              for index, item in enumerate(downloaded, 1):
-
-                  filename = item["name"]
-
-                  print(
-                      f"\n[{index}/{len(downloaded)}] "
-                      f"Uploading: {filename}"
-                  )
-
-                  with open(item["path"], "rb") as f:
-
-                      response = session.post(
-                          upload_url,
-                          headers={
-                              **headers,
-                              "Content-Type": item["content_type"]
-                          },
-                          params={
-                              "name": filename
-                          },
-                          data=f,
-                          timeout=(30, 600)
-                      )
-
-                  check(response)
-
-                  uploaded += 1
-
-                  print(
-                      f"Uploaded successfully: {filename}"
-                  )
-
-              # =====================================
-              # Final report
-              # =====================================
-
-              print("\n")
-              print("=" * 50)
-              print("MERGE COMPLETED SUCCESSFULLY")
-              print("=" * 50)
-
-              print(f"Repository: {repo}")
-              print(f"Total releases: {len(releases)}")
-              print(f"Uploaded assets: {uploaded}")
-              print(f"Skipped duplicates: {len(duplicates)}")
-
-              if duplicates:
-
-                  print("\nDuplicate files skipped:")
-
-                  for item in duplicates:
-
-                      print(
-                          f"- {item['name']} "
-                          f"(Release: {item['release']})"
-                      )
-
-              print(
-                  f"\nRelease URL: "
-                  f"{new_release['html_url']}"
-              )
-
-              print("=" * 50)
-
-          PY
+          set -euo pipefail
+          work="$(mktemp -d)"
+          mkdir "$work/files"
+
+          # All assets of all releases, except drafts and the target release itself
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '
+            .[]
+            | select(.draft | not)
+            | select(.tag_name != env.TARGET_TAG)
+            | select(env.INCLUDE_PRE == "true" or (.prerelease | not))
+            | .tag_name as $tag
+            | .assets[]
+            | select(.state == "uploaded")
+            | [.id, .size, (.digest // "-"), $tag, .name]
+            | @tsv' > "$work/assets.tsv"
+
+          total=$(wc -l < "$work/assets.tsv")
+          echo "Found $total assets"
+          if [ "$total" -eq 0 ]; then
+            echo "::warning::No assets found"
+            exit 0
+          fi
+          if [ "$total" -gt 1000 ]; then
+            echo "::error::A release can hold at most 1000 assets (found $total)"
+            exit 1
+          fi
+
+          if ! gh release view "$TARGET_TAG" >/dev/null 2>&1; then
+            gh release create "$TARGET_TAG" \
+              --title "$TITLE" \
+              --notes "Assets collected from all releases of this repository." \
+              --latest=false
+          fi
+
+          # Assets already in the target release (name, size, digest), to skip them on re-runs
+          release_id=$(gh api "repos/$GH_REPO/releases/tags/$TARGET_TAG" --jq '.id')
+          gh api --paginate "repos/$GH_REPO/releases/$release_id/assets?per_page=100" \
+            --jq '.[] | select(.state == "uploaded") | [.name, .size, (.digest // "-")] | @tsv' > "$work/existing.tsv"
+
+          # Releases are listed newest first: one file is kept per name
+          declare -A seen seen_size
+          same=()
+          different=()
+          while IFS=$'\t' read -r id size digest tag name; do
+            if [ -n "${seen[$name]:-}" ]; then
+              line="$name ($size bytes) from $tag, kept the one from ${seen[$name]} (${seen_size[$name]} bytes)"
+              if [ "$size" = "${seen_size[$name]}" ]; then
+                same+=("$line")
+              else
+                different+=("$line")
+              fi
+              continue
+            fi
+            seen[$name]="$tag"
+            seen_size[$name]="$size"
+
+            current=$(awk -F'\t' -v n="$name" '$1 == n { print $2 "\t" $3 }' "$work/existing.tsv")
+            if [ -n "$current" ]; then
+              IFS=$'\t' read -r old_size old_digest <<< "$current"
+              if [ "$old_size" = "$size" ] && { [ "$digest" = "-" ] || [ "$old_digest" = "$digest" ]; }; then
+                echo "Skip: $name"
+                continue
+              fi
+            fi
+
+            echo "Copy: $tag / $name"
+            gh api -H "Accept: application/octet-stream" \
+              "repos/$GH_REPO/releases/assets/$id" > "$work/files/$name"
+            gh release upload "$TARGET_TAG" "$work/files/$name" --clobber
+            rm -f "$work/files/$name"
+          done < "$work/assets.tsv"
+
+          echo "===== Same name and same size (only one kept): ${#same[@]} ====="
+          if [ ${#same[@]} -gt 0 ]; then printf '%s\n' "${same[@]}"; fi
+
+          echo "===== Same name, different size (newest kept): ${#different[@]} ====="
+          if [ ${#different[@]} -gt 0 ]; then
+            printf '%s\n' "${different[@]}"
+            echo "::warning::${#different[@]} files with a repeated name but a different size were not copied"
+          fi
+
+          echo "Done"
