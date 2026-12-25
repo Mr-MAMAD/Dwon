@@ -69,19 +69,27 @@ jobs:
                   total = buttons.count()
                   print(total, "buttons on", url)
                   for i in range(total):
-                      name, before = f"button {i}", set(found)
+                      name, before, status = f"button {i}", set(found), "NO NEW LINK"
                       try:
                           button = buttons.nth(i)
                           name = button.get_attribute("aria-label", timeout=5000).replace("دانلود", "").strip()
                           clicking[0] = True
-                          with page.expect_request("**/proxy/asset/**", timeout=10000):
-                              button.click(timeout=5000)
-                          page.wait_for_timeout(200)
+                          button.dispatch_event("click", timeout=5000)
+                          popup = page.locator('div[class*="_overlay_"]')
+                          for _ in range(50):   # wait up to 10s for a link or a popup
+                              page.wait_for_timeout(200)
+                              if popup.count() or any("/proxy/asset/" in u for u in found - before):
+                                  break
+                          if popup.count():
+                              text = popup.first.inner_text(timeout=2000)
+                              status = "TOO LARGE (over 500 MB)" if "بسیار بزرگ" in text else "POPUP: " + " ".join(text.split())[:150]
+                              popup.locator('button[aria-label="بستن"]').click(timeout=5000)
+                              popup.first.wait_for(state="detached", timeout=5000)
                       except Exception as e:
                           print("click failed:", name, e)
                       clicking[0] = False
-                      new = found - before
-                      named.append(name + "\t" + (" ".join(sorted(new)) or "NO NEW LINK"))
+                      new = {u for u in found - before if "/proxy/asset/" in u}
+                      named.append(name + "\t" + (" ".join(sorted(new)) or status))
                       print(f"{i + 1}/{total}", named[-1], flush=True)
                       with open("files.txt", "a") as f:      # saved after every click
                           f.write(named[-1] + "\n")
@@ -100,7 +108,6 @@ jobs:
                   for rel in data:
                       for a in rel["assets"]:
                           found.add(a["browser_download_url"])
-                          found.add(f"https://scorpian.ir/proxy/asset/Mr-MAMAD/Dwon/{a['id']}")
                   n += 1
           except Exception as e:
               print("GitHub API:", e)
