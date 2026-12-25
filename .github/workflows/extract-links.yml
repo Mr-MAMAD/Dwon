@@ -5,7 +5,7 @@ permissions:
 jobs:
   extract:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 120
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -30,7 +30,7 @@ jobs:
 
           def capture(route):
               found.add(route.request.url)   # record the link, skip the file itself
-              route.abort()
+              route.fulfill(status=204)
 
           with sync_playwright() as p:
               browser = p.chromium.launch()
@@ -74,16 +74,17 @@ jobs:
                           button = buttons.nth(i)
                           name = button.get_attribute("aria-label", timeout=5000).replace("دانلود", "").strip()
                           clicking[0] = True
-                          button.click(timeout=5000)
-                          page.wait_for_timeout(2000)
+                          with page.expect_request("**/proxy/asset/**", timeout=10000):
+                              button.click(timeout=5000)
+                          page.wait_for_timeout(200)
                       except Exception as e:
                           print("click failed:", name, e)
                       clicking[0] = False
                       new = found - before
                       named.append(name + "\t" + (" ".join(sorted(new)) or "NO NEW LINK"))
-                      print(named[-1])
-                      if page.url != url:
-                          page.goto(url, wait_until="networkidle")
+                      print(f"{i + 1}/{total}", named[-1], flush=True)
+                      with open("files.txt", "a") as f:      # saved after every click
+                          f.write(named[-1] + "\n")
               browser.close()
 
           # Same repo on GitHub, if it is public there
@@ -105,12 +106,12 @@ jobs:
               print("GitHub API:", e)
 
           open("links.txt", "w").write("\n".join(sorted(found)) + "\n")
-          open("files.txt", "w").write("\n".join(named) + "\n")
           print(len(found), "links")
           PY
           python extract.py
           cat links.txt
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: links
           path: |
