@@ -15,11 +15,9 @@ jobs:
           pip install playwright==1.49.1
           playwright install --with-deps chromium
       - name: Extract links
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           cat > extract.py <<'PY'
-          import json, os, re, urllib.request
+          import re
           from urllib.parse import urljoin
           from playwright.sync_api import sync_playwright
 
@@ -57,7 +55,7 @@ jobs:
                       continue
                   page.evaluate("document.querySelectorAll('details').forEach(d => d.open = true)")
                   for href in page.eval_on_selector_all("a[href]", "a => a.map(x => x.href)"):
-                      if "/proxy/asset/" in href or "/releases/download/" in href:
+                      if "/proxy/asset/" in href:
                           found.add(href)
                       elif href.startswith(START) and "page=" in href:
                           todo.append(href)
@@ -94,23 +92,6 @@ jobs:
                       with open("files.txt", "a") as f:      # saved after every click
                           f.write(named[-1] + "\n")
               browser.close()
-
-          # Same repo on GitHub, if it is public there
-          try:
-              n = 1
-              while True:
-                  req = urllib.request.Request(
-                      f"https://api.github.com/repos/Mr-MAMAD/Dwon/releases?per_page=100&page={n}",
-                      headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
-                  data = json.load(urllib.request.urlopen(req, timeout=30))
-                  if not data:
-                      break
-                  for rel in data:
-                      for a in rel["assets"]:
-                          found.add(a["browser_download_url"])
-                  n += 1
-          except Exception as e:
-              print("GitHub API:", e)
 
           open("links.txt", "w").write("\n".join(sorted(found)) + "\n")
           print(len(found), "links")
