@@ -7,6 +7,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Install Playwright
         run: |
           pip install playwright==1.49.1
@@ -23,6 +26,7 @@ jobs:
           START = "https://scorpian.ir/repos/Mr-MAMAD/Dwon/releases"
           WORD = re.compile(r"download|دانلود", re.I)
           found = set()
+          named = []   # file name + link
 
           def capture(route):
               found.add(route.request.url)   # record the link, skip the file itself
@@ -33,6 +37,13 @@ jobs:
               ctx = browser.new_context()
               ctx.route("**/proxy/asset/**", capture)
               page = ctx.new_page()
+              clicking = [False]
+              def log(req):   # any page or file request caused by a click
+                  if clicking[0] and req.resource_type in ("document", "fetch", "xhr", "other"):
+                      print("after click:", req.url)
+                      found.add(req.url)
+              ctx.on("request", log)
+              page.on("download", lambda d: found.add(d.url))
               todo, seen = [START], set()
               while todo and len(seen) < 50:
                   url = todo.pop(0)
@@ -50,14 +61,27 @@ jobs:
                           found.add(href)
                       elif href.startswith(START) and "page=" in href:
                           todo.append(href)
-                  # buttons without a normal href
-                  buttons = page.locator("button, [role=button], a:not([href])").filter(has_text=WORD)
-                  for i in range(buttons.count()):
+                  buttons = page.locator('li[class*="_asset_"] button[class*="_download_"]')
+                  try:
+                      buttons.first.wait_for(timeout=15000)
+                  except Exception:
+                      print("no download buttons on", url)
+                  total = buttons.count()
+                  print(total, "buttons on", url)
+                  for i in range(total):
+                      name, before = f"button {i}", set(found)
                       try:
-                          buttons.nth(i).click(timeout=5000)
-                          page.wait_for_timeout(1000)
+                          button = buttons.nth(i)
+                          name = button.get_attribute("aria-label", timeout=5000).replace("دانلود", "").strip()
+                          clicking[0] = True
+                          button.click(timeout=5000)
+                          page.wait_for_timeout(2000)
                       except Exception as e:
-                          print("click failed:", e)
+                          print("click failed:", name, e)
+                      clicking[0] = False
+                      new = found - before
+                      named.append(name + "\t" + (" ".join(sorted(new)) or "NO NEW LINK"))
+                      print(named[-1])
                       if page.url != url:
                           page.goto(url, wait_until="networkidle")
               browser.close()
@@ -81,6 +105,7 @@ jobs:
               print("GitHub API:", e)
 
           open("links.txt", "w").write("\n".join(sorted(found)) + "\n")
+          open("files.txt", "w").write("\n".join(named) + "\n")
           print(len(found), "links")
           PY
           python extract.py
@@ -88,4 +113,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: links
-          path: links.txt
+          path: |
+            links.txt
+            files.txt
