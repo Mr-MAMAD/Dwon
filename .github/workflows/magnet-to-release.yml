@@ -1,52 +1,290 @@
-name: Download Magnet to Release
+
+name: multi-magnet-to-release
 
 on:
   workflow_dispatch:
     inputs:
-      magnet_link:
-        description: 'لینک مگنت'
+      magnet_links:
+        description: "Enter multiple Magnet links (one per line)"
         required: true
+        type: string
+
+      release_tag:
+        description: "GitHub Release tag"
+        required: true
+        default: "magnet-download"
         type: string
 
 permissions:
   contents: write
 
 jobs:
-  download-and-release:
+  download-and-upload:
+    name: Download Multiple Torrents
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 360
+
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install aria2
-        run: sudo apt-get update && sudo apt-get install -y aria2
-
-      - name: Download via magnet link
+      - name: Install dependencies
         run: |
-          mkdir -p downloads
-          aria2c \
-            --dir=downloads \
-            --seed-time=0 \
-            --seed-ratio=0.0 \
-            --max-connection-per-server=16 \
-            --split=16 \
-            --bt-stop-timeout=300 \
-            "${{ inputs.magnet_link }}"
+          sudo apt-get update
+          sudo apt-get install -y aria2
 
-      - name: List downloaded files
-        run: ls -lh downloads
-
-      - name: Generate release tag
-        id: tag
-        run: echo "tag=release-$(date +'%Y%m%d-%H%M%S')-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-
-      - name: Create GitHub Release with assets
+      - name: Download and Upload Torrents
+        shell: bash
         env:
+          MAGNET_LINKS: ${{ inputs.magnet_links }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ steps.tag.outputs.tag }}" \
-            downloads/* \
-            --title "${{ steps.tag.outputs.tag }}" \
-            --notes "دانلود شده از مگنت لینک به‌صورت خودکار" \
-            --repo "${{ github.repository }}"
+          set -uo pipefail
+
+          WORK_DIR="$RUNNER_TEMP/magnet-work"
+          mkdir -p "$WORK_DIR"
+
+          SUCCESS=0
+          FAILED=0
+          TOTAL=0
+
+          declare -A USED_NAMES
+
+          # Check or create release
+          if ! gh release view "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+
+            echo "Creating release: $RELEASE_TAG"
+
+            if ! gh release create "$RELEASE_TAG" \
+              --title "$RELEASE_TAG" \
+              --notes "Magnet torrent downloads." \
+              --repo "$GITHUB_REPOSITORY"; then
+              echo "ERROR: Could not create release."
+              exit 1
+            fi
+          fi
+
+          # Load existing release asset names
+          while IFS= read -r name; do
+            [[ -n "$name" ]] && USED_NAMES["$name"]=1
+          done < <(
+            gh release view "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --json assets \
+              --jq '.assets[].name'
+          )
+
+          # Generate a unique asset name
+          unique_name() {
+            local original="$1"
+            local candidate="$original"
+            local base ext
+            local n=2
+
+            while [[ -n "${USED_NAMES[$candidate]+x}" ]]; do
+
+              if [[ "$original" == *.* && "$original" != .* ]]; then
+                base="${original%.*}"
+                ext=".${original##*.}"
+                candidate="${base}__${n}${ext}"
+              else
+                candidate="${original}__${n}"
+              fi
+
+              n=$((n + 1))
+            done
+
+            USED_NAMES["$candidate"]=1
+            printf '%s' "$candidate"
+          }
+
+          # Prepare input list
+          printf '%s\n' "$MAGNET_LINKS" |
+            sed 's/\r$//' |
+            sed '/^[[:space:]]*$/d; /^[[:space:]]*#/d' \
+            > "$WORK_DIR/magnets.txt"
+
+          TOTAL=$(wc -l < "$WORK_DIR/magnets.txt")
+
+          if (( TOTAL == 0 )); then
+            echo "ERROR: No valid magnet links."
+            exit 1
+          fi
+
+          echo "Total torrents: $TOTAL"
+
+          INDEX=0
+
+          while IFS= read -r MAGNET || [[ -n "$MAGNET" ]]; do
+
+            INDEX=$((INDEX + 1))
+
+            TORRENT_DIR="$WORK_DIR/torrent-$INDEX"
+            ASSET_DIR="$WORK_DIR/assets-$INDEX"
+
+            mkdir -p "$TORRENT_DIR" "$ASSET_DIR"
+
+            echo ""
+            echo "======================================"
+            echo "TORRENT $INDEX / $TOTAL"
+            echo "======================================"
+
+            # Download torrent
+            if ! aria2c \
+              --bt-enable-lpd=true \
+              --enable-dht=true \
+              --enable-dht6=true \
+              --enable-peer-exchange=true \
+              --seed-time=1 \
+              --seed-ratio=0.0 \
+              --file-allocation=none \
+              --max-tries=5 \
+              --retry-wait=10 \
+              --connect-timeout=30 \
+              --bt-tracker-connect-timeout=30 \
+              --bt-tracker-timeout=60 \
+              --summary-interval=30 \
+              --console-log-level=notice \
+              --dir="$TORRENT_DIR" \
+              "$MAGNET"; then
+
+              echo "FAILED: Torrent download error."
+              FAILED=$((FAILED + 1))
+              rm -rf "$TORRENT_DIR" "$ASSET_DIR"
+              continue
+            fi
+
+            echo "Download completed."
+
+            # Collect downloaded files
+            FILE_COUNT=0
+            UPLOAD_FAILED=0
+            MAX_SIZE=$((1900 * 1024 * 1024))
+
+            while IFS= read -r -d '' FILE; do
+
+              RELATIVE_PATH="${FILE#"$TORRENT_DIR"/}"
+              ASSET_NAME="${RELATIVE_PATH//\//__}"
+
+              echo "Preparing: $RELATIVE_PATH"
+
+              SIZE=$(stat -c%s "$FILE")
+
+              if (( SIZE > MAX_SIZE )); then
+
+                echo "Large file: splitting into parts."
+
+                PREFIX="$ASSET_DIR/${ASSET_NAME}.part"
+
+                if ! split \
+                  -b 1900M \
+                  -d \
+                  -a 6 \
+                  -- "$FILE" "$PREFIX"; then
+
+                  echo "ERROR: Split failed."
+                  UPLOAD_FAILED=1
+                  continue
+                fi
+
+                for PART in "$PREFIX"*; do
+
+                  [[ -f "$PART" ]] || continue
+
+                  PART_NAME=$(unique_name "$(basename "$PART")")
+
+                  mv -- "$PART" "$ASSET_DIR/$PART_NAME"
+
+                  echo "Prepared part: $PART_NAME"
+                  FILE_COUNT=$((FILE_COUNT + 1))
+
+                done
+
+              else
+
+                UNIQUE_NAME=$(unique_name "$ASSET_NAME")
+
+                cp -- "$FILE" "$ASSET_DIR/$UNIQUE_NAME"
+
+                FILE_COUNT=$((FILE_COUNT + 1))
+
+              fi
+
+            done < <(
+              find "$TORRENT_DIR" -type f \
+                ! -name '*.aria2' -print0
+            )
+
+            if (( FILE_COUNT == 0 )); then
+              echo "FAILED: No files found."
+              FAILED=$((FAILED + 1))
+              rm -rf "$TORRENT_DIR" "$ASSET_DIR"
+              continue
+            fi
+
+            echo "Files prepared: $FILE_COUNT"
+
+            # Upload assets one by one
+            for ASSET in "$ASSET_DIR"/*; do
+
+              [[ -f "$ASSET" ]] || continue
+
+              ASSET_NAME=$(basename "$ASSET")
+
+              echo "Uploading: $ASSET_NAME"
+
+              if gh release upload "$RELEASE_TAG" "$ASSET" \
+                --repo "$GITHUB_REPOSITORY"; then
+
+                echo "Upload successful: $ASSET_NAME"
+
+              else
+
+                echo "Upload failed: $ASSET_NAME"
+                UPLOAD_FAILED=1
+
+              fi
+
+            done
+
+            if (( UPLOAD_FAILED == 0 )); then
+              SUCCESS=$((SUCCESS + 1))
+              echo "TORRENT $INDEX: SUCCESS"
+            else
+              FAILED=$((FAILED + 1))
+              echo "TORRENT $INDEX: PARTIAL/FAILED"
+            fi
+
+            # Free disk space before next torrent
+            rm -rf "$TORRENT_DIR" "$ASSET_DIR"
+
+          done < "$WORK_DIR/magnets.txt"
+
+          # Final report
+          echo ""
+          echo "======================================"
+          echo "FINAL REPORT"
+          echo "======================================"
+
+          echo "Total: $TOTAL"
+          echo "Successful: $SUCCESS"
+          echo "Failed: $FAILED"
+
+          {
+            echo "## Multi-Magnet Download Report"
+            echo ""
+            echo "| Status | Count |"
+            echo "|---|---:|"
+            echo "| Total torrents | $TOTAL |"
+            echo "| Successful | $SUCCESS |"
+            echo "| Failed / Partial | $FAILED |"
+            echo ""
+            echo "Release: $RELEASE_TAG"
+            echo ""
+            echo "[Open Release](https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if (( FAILED > 0 )); then
+            exit 1
+          fi
+
+          echo "All torrents completed successfully."
